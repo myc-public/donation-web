@@ -1,7 +1,7 @@
 #!/usr/bin/env groovy
 
 // CI du front donation-web (K6a, DF1-DF4) : meme modele que inner-donation-api (parametre BRANCH,
-// jenkins.properties, image par BuildConfig, tag immuable, Update GitOps), outillage Node a la place de Maven.
+// jenkins.properties, image par docker build, tag immuable, Update GitOps), outillage Node a la place de Maven.
 // Pas de publication dans Nexus : l'image est le livrable (dist/ y est entierement contenu).
 
 final jenkinsProperties = 'cicd/jenkins.properties'
@@ -17,7 +17,6 @@ GITOPS_ENV = ""
 SONAR_PROJECT_KEY = ""
 IMAGE_TAG = ""
 IMAGE_DIGEST = ""
-OPENSHIFT_NAMESPACE = ""
 
 // D6-12 : commande npm qui telecharge des paquets (npm ci, npx), par le proxy npm de Nexus. Le .npmrc n'existe que
 // le temps de la commande (supprime meme en cas d'echec) : sans lui, les autres etapes npm ne lisent aucun identifiant.
@@ -44,15 +43,7 @@ def npmViaNexus(String npmCommand) {
 }
 
 pipeline {
-    agent {
-        kubernetes {
-            cloud 'openshift'
-            inheritFrom 'nodejs'
-            // Pas d'injection de l'agent (Java absent de l'image node) : conteneur jnlp standard (Java, git),
-            // etapes executees dans le conteneur node
-            defaultContainer 'node'
-        }
-    }
+    agent { label 'nodejs' }
 
     options {
         timestamps()
@@ -63,6 +54,9 @@ pipeline {
 
     parameters {
         choice(name: 'BRANCH', choices: ['develop', 'uat', 'preprod', 'main'], description: 'Git Branch to be used by the build')
+        booleanParam(name: 'SONAR', defaultValue: true, description: 'Analyse SonarCloud et Quality Gate bloquant')
+        booleanParam(name: 'PUSH_ECR', defaultValue: false, description: 'Pousser l image dans Amazon ECR')
+        booleanParam(name: 'DEPLOY', defaultValue: false, description: 'Ecrire le tag dans gitops-platform (exige PUSH_ECR)')
     }
 
     stages {
@@ -169,6 +163,7 @@ pipeline {
         }
 
         stage('Sonar Code analysis') {
+            when { expression { params.SONAR } }
             steps {
                 // Memes limites que l'API (plan SonarCloud gratuit) : pas de sonar.branch.name, Quality Gate synchrone.
                 // Scanner npm (version epinglee) par Nexus ; jeton de Jenkins (SONAR_AUTH_TOKEN) passe par l'environnement
@@ -201,37 +196,33 @@ pipeline {
         stage('Build Image') {
             steps {
                 script {
-                    // git n'est pas dans l'image node:slim : commandes git dans le conteneur jnlp
-                    def gitShort = ''
-                    container('jnlp') {
-                        gitShort = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
-                    }
+                    def gitShort = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
                     IMAGE_TAG = "${VERSION}-${gitShort}-b${env.BUILD_NUMBER}".toString()
-                    OPENSHIFT_NAMESPACE = sh(script: 'cat /var/run/secrets/kubernetes.io/serviceaccount/namespace', returnStdout: true).trim()
-
-                    // Contexte = dist/ et nginx/ (comme .dockerignore), Dockerfile a la racine du contexte
-                    sh '''
+                    sh """
                         rm -rf image-context && mkdir -p image-context
                         cp -r dist nginx image-context/
                         cp cicd/openshift/Dockerfile image-context/Dockerfile
-                    '''
+                        docker build -t myc/${GITOPS_APP}:${IMAGE_TAG} image-context
+                    """
+                    IMAGE_DIGEST = sh(script: "docker image inspect --format '{{.Id}}' myc/${GITOPS_APP}:${IMAGE_TAG}", returnStdout: true).trim()
+                }
+            }
+        }
 
-                    withEnv(["IMAGE_NAME=${GITOPS_APP}", "IMAGE_TAG=${IMAGE_TAG}"]) {
-                        container('oc') {
-                            sh '''
-                                set -eu
-                                oc apply -f cicd/openshift/build.yaml
-                                oc start-build "bc/${IMAGE_NAME}" --from-dir=image-context --follow --wait
-                                oc tag "${IMAGE_NAME}:latest" "${IMAGE_NAME}:${IMAGE_TAG}"
-                                oc get istag "${IMAGE_NAME}:${IMAGE_TAG}" -o jsonpath='{.image.metadata.name}' > image-digest.txt
-                            '''
-                        }
+        stage('Push ECR') {
+            when { expression { params.PUSH_ECR } }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'aws-ecr-credentials', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+                    withEnv(["IMAGE=${GITOPS_APP}:${IMAGE_TAG}"]) {
+                        sh '''
+                            set -eu
+                            : "${ECR_REGISTRY:?ECR_REGISTRY absent}"
+                            trap 'docker logout "$ECR_REGISTRY" >/dev/null' EXIT
+                            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+                            docker tag "myc/$IMAGE" "$ECR_REGISTRY/myc/$IMAGE"
+                            docker push "$ECR_REGISTRY/myc/$IMAGE"
+                        '''
                     }
-                    IMAGE_DIGEST = readFile('image-digest.txt').trim()
-                    if (!IMAGE_DIGEST) {
-                        error("Image ${GITOPS_APP}:${IMAGE_TAG} introuvable dans le registry apres le build")
-                    }
-                    echo "Image poussee : ${OPENSHIFT_NAMESPACE}/${GITOPS_APP}:${IMAGE_TAG} (${IMAGE_DIGEST})"
                 }
             }
         }
@@ -240,6 +231,7 @@ pipeline {
         //   develop -> overlays/dev  : commit direct sur main (deploiement automatique)
         //   autres  -> branche promote/... a merger par PR (uat, preprod, prod)
         stage('Update GitOps') {
+            when { expression { params.DEPLOY && params.PUSH_ECR } }
             steps {
                 script {
                     def envByBranch = [develop: 'dev', uat: 'uat', preprod: 'preprod', main: 'prod']
@@ -250,62 +242,60 @@ pipeline {
                         withEnv(["GITOPS_URL=${GITOPS_URL}", "GITOPS_APP=${GITOPS_APP}", "GITOPS_ENV=${GITOPS_ENV}",
                                  "IMAGE_TAG=${IMAGE_TAG}", "DIRECT_COMMIT=${directCommit}"]) {
                             // git n'est pas dans l'image node:slim : etape dans le conteneur jnlp
-                            container('jnlp') {
-                                sh '''
-                                    set -eu
-                                    # Identifiants fournis via GIT_ASKPASS : rien dans l'URL ni dans les logs
-                                    ASKPASS="$(pwd)/git-askpass.sh"
-                                    cat > "$ASKPASS" <<'EOF'
+                            sh '''
+                                set -eu
+                                # Identifiants fournis via GIT_ASKPASS : rien dans l'URL ni dans les logs
+                                ASKPASS="$(pwd)/git-askpass.sh"
+                                cat > "$ASKPASS" <<'EOF'
 #!/bin/sh
 case "$1" in
   Username*) printf '%s' "$GITOPS_USER" ;;
   *)         printf '%s' "$GITOPS_TOKEN" ;;
 esac
 EOF
-                                    chmod 700 "$ASKPASS"
-                                    export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
+                                chmod 700 "$ASKPASS"
+                                export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
 
-                                    rm -rf gitops
-                                    git clone --depth 1 --branch main "$GITOPS_URL" gitops
-                                    cd gitops
+                                rm -rf gitops
+                                git clone --depth 1 --branch main "$GITOPS_URL" gitops
+                                cd gitops
 
-                                    OVERLAY="apps/${GITOPS_APP}/overlays/${GITOPS_ENV}/kustomization.yaml"
-                                    [ -f "$OVERLAY" ] || { echo "Overlay introuvable dans le depot GitOps : $OVERLAY"; exit 1; }
+                                OVERLAY="apps/${GITOPS_APP}/overlays/${GITOPS_ENV}/kustomization.yaml"
+                                [ -f "$OVERLAY" ] || { echo "Overlay introuvable dans le depot GitOps : $OVERLAY"; exit 1; }
 
-                                    sed -i -E "s|^([[:space:]]*newTag:).*|\\1 ${IMAGE_TAG}|" "$OVERLAY"
-                                    grep -q "newTag: ${IMAGE_TAG}$" "$OVERLAY" || { echo "Mise a jour de newTag impossible dans $OVERLAY"; exit 1; }
+                                sed -i -E "s|^([[:space:]]*newTag:).*|\\1 ${IMAGE_TAG}|" "$OVERLAY"
+                                grep -q "newTag: ${IMAGE_TAG}$" "$OVERLAY" || { echo "Mise a jour de newTag impossible dans $OVERLAY"; exit 1; }
 
-                                    if git diff --quiet; then
-                                        echo "GitOps deja a jour (${IMAGE_TAG})"
-                                        git rev-parse HEAD > ../gitops-commit.txt
-                                        exit 0
-                                    fi
-
-                                    git -c user.name="jenkins-ci" -c user.email="jenkins-ci@users.noreply.github.com" \\
-                                        commit -q -am "chore(${GITOPS_APP}): ${GITOPS_ENV} -> ${IMAGE_TAG} [build ${BUILD_NUMBER}]"
+                                if git diff --quiet; then
+                                    echo "GitOps deja a jour (${IMAGE_TAG})"
                                     git rev-parse HEAD > ../gitops-commit.txt
+                                    exit 0
+                                fi
 
-                                    if [ "$DIRECT_COMMIT" = "true" ]; then
-                                        pushed=0
-                                        for attempt in 1 2 3; do
-                                            if git push -q origin HEAD:main; then pushed=1; break; fi
-                                            git pull -q --rebase origin main
-                                        done
-                                        [ "$pushed" = "1" ] || { echo "Push GitOps en echec apres 3 tentatives"; exit 1; }
-                                        echo "GitOps mis a jour : ${GITOPS_APP} ${GITOPS_ENV} -> ${IMAGE_TAG}"
-                                    else
-                                        PROMOTE_BRANCH="promote/${GITOPS_APP}-${GITOPS_ENV}-${IMAGE_TAG}"
-                                        git push -q origin "HEAD:refs/heads/${PROMOTE_BRANCH}"
-                                        echo "Branche ${PROMOTE_BRANCH} poussee : ouvrir une Pull Request vers main pour deployer en ${GITOPS_ENV}"
-                                    fi
-                                '''
-                            }
+                                git -c user.name="jenkins-ci" -c user.email="jenkins-ci@users.noreply.github.com" \\
+                                    commit -q -am "chore(${GITOPS_APP}): ${GITOPS_ENV} -> ${IMAGE_TAG} [build ${BUILD_NUMBER}]"
+                                git rev-parse HEAD > ../gitops-commit.txt
+
+                                if [ "$DIRECT_COMMIT" = "true" ]; then
+                                    pushed=0
+                                    for attempt in 1 2 3; do
+                                        if git push -q origin HEAD:main; then pushed=1; break; fi
+                                        git pull -q --rebase origin main
+                                    done
+                                    [ "$pushed" = "1" ] || { echo "Push GitOps en echec apres 3 tentatives"; exit 1; }
+                                    echo "GitOps mis a jour : ${GITOPS_APP} ${GITOPS_ENV} -> ${IMAGE_TAG}"
+                                else
+                                    PROMOTE_BRANCH="promote/${GITOPS_APP}-${GITOPS_ENV}-${IMAGE_TAG}"
+                                    git push -q origin "HEAD:refs/heads/${PROMOTE_BRANCH}"
+                                    echo "Branche ${PROMOTE_BRANCH} poussee : ouvrir une Pull Request vers main pour deployer en ${GITOPS_ENV}"
+                                fi
+                            '''
                         }
                     }
 
                     def gitopsCommit = readFile('gitops-commit.txt').trim()
                     def imageVersion = """\
-image=image-registry.openshift-image-registry.svc:5000/${OPENSHIFT_NAMESPACE}/${GITOPS_APP}
+image=${env.ECR_REGISTRY}/myc/${GITOPS_APP}
 tag=${IMAGE_TAG}
 digest=${IMAGE_DIGEST}
 gitops.environment=${GITOPS_ENV}
